@@ -1,0 +1,113 @@
+# greenheron-rt21
+
+Independent, pre-alpha Python library for read-only Green Heron RT-21 and
+RT-21 Az/El observations. No WaveScope or third-party runtime dependencies.
+Python 3.11+, POSIX (including Linux); no Windows transport support yet.
+Source: [getpwnam/greenheron-rt21](https://github.com/getpwnam/greenheron-rt21).
+The Python import is `rt21`; the distribution name is `greenheron-rt21`.
+Not published to PyPI.
+
+## Local installation
+
+```sh
+git clone https://github.com/getpwnam/greenheron-rt21.git
+cd greenheron-rt21
+uv venv --python python3 .venv
+uv pip install --python .venv/bin/python3 -e '.[test]'
+.venv/bin/python3 -m pytest -q
+.venv/bin/python3 -m ruff check .
+```
+
+## Read-only use
+
+Only run these examples after confirming exclusive ownership of the exact
+channel, idle hardware, operator supervision and an independent local stop.
+Construction does not connect; entering the context opens the connection.
+
+```python
+from rt21 import Client, TCP
+
+# Documentation address: replace only with an explicitly authorized endpoint.
+with Client(TCP("192.0.2.10", 10001)) as controller:
+    print(controller.read_model())
+    print(controller.read_heading())
+```
+
+For direct serial use `Serial("/dev/serial/by-id/your-controller", baud=4800)`
+instead of `TCP(...)`. The serial transport sets 8N1 with no flow control and
+requests OS terminal exclusivity; that does not prove no prior process owns it.
+Do not connect two clients to the same hardware or displace another bridge
+client. A composite Az/El setup uses separate physical channels; both use query
+digit `1`. The transport bridge vendor is irrelevant.
+
+`Options` defaults: `connect_timeout_s=2`, `write_timeout_s=1`,
+`read_timeout_s=2`, `max_frame_bytes=128`. Timeouts must be finite, greater than
+zero and at most 30 seconds; frame size must be an integer from 32 through 1024.
+Read/write deadlines cover the whole operation, not individual fragments.
+The read timeout also bounds a competing transaction's lock wait. Serial open
+and configuration use nonblocking operations with elapsed-budget checks, not
+kernel-level cancellation. TCP requires a numeric IPv4/IPv6 address so DNS
+cannot bypass the connection deadline.
+
+Transactions are serialized within a client. Any query/parsing failure closes
+the connection; subsequent reads fail until explicit `connect()`. There is no
+automatic reconnect, retry or command replay. Extra queued bytes after a frame
+are rejected, including a short read ending exactly at its semicolon; clean
+EOF after a complete response is accepted. A later reply arriving after the
+queue check cannot be ruled out. Serial reconnects may retain delayed data.
+Transport connectivity or a returned heading is not proof of stopping.
+
+## Supported wire variants
+
+- Model: the manual-derived `SOH RT-21 Version X.Y ;` form (no surrounding
+  spaces/quotes), or observed `1 SOH AzEl 2.013 ;` with the same exact framing
+  and a numeric version. Returned text excludes framing bytes.
+- Heading: the manual-derived SOH plus three digits and tenths, or an unprefixed
+  one-to-three-digit number with optional single leading space and exactly one
+  decimal place. Range 0.0–359.9. No integer fallback, trailing whitespace,
+  arbitrary stripping of control bytes or signed elevation conversion.
+- `R21;` is deliberately not transmitted or interpreted. Captured responses
+  include binary bytes and an identical heading suffix, but the prefix fields
+  and running/stopped mapping remain unknown.
+
+The public client sends only `R11;` and `BI1;`. There is no arbitrary command
+console, movement, stop assurance, reset, calibration or EEPROM operation.
+Never use a bare semicolon for initialization: it is also a stop command.
+Freshness policy, per-axis health, physical calibration, resource ownership
+and application integration belong to the caller.
+
+## Evidence
+
+The sanitized fixture contains the authorized 2026-12-12 stopped-axis capture:
+both controllers returned `AzEl 2.013`, with headings 180.0 and 0.0 independently
+confirmed by the operator. Endpoints are intentionally omitted.
+
+The [RT-21 manual, Appendix F, printed page 43](https://www.greenheronengineering.com/wp-content/uploads/2019/08/RT-21_Manual_current.pdf#page=47)
+describes `R21;` as heading plus status (`1` running / `2` stopped), but gives
+no byte layout. Those values do not establish the meaning of the observed
+Az/El binary prefix. Both axes were stopped, yet one prefix byte differed.
+The exact captured prefixes were `01 30 00 3e` (azimuth) and `01 30 01 3e`
+(elevation), each followed by its `BI1;` heading reply. ASCII `0` is `30`;
+neither the common ASCII `0` nor the differing binary byte can be equated to
+the manual's `1`/`2` status values. Axis/mode and movement flags are hypotheses,
+not decoded fields. A supervised running-state capture or vendor clarification
+is needed before exposing motion status.
+The [Az/El addendum](https://www.manualslib.com/manual/1481759/Green-Heron-Rt-21.html)
+describes separate boards and serial ports, not a complete `R21;` grammar.
+[Hamlib's RT-21 readback implementation](https://github.com/Hamlib/Hamlib/blob/195ed0154378d6a0d6413036e73a5a056d9e3243/rotators/rotorez/rotorez.c)
+independently documents unprefixed, space-padded tenths replies. No code from
+external controller projects was copied.
+
+The [usa4148/rt21-controller decoder](https://github.com/usa4148/rt21-controller/blob/80404011bd7ab84ed68f228b42a004258f5f7775/rt21_web.py#L375)
+reports the same binary shape on a different firmware/bridge combination and
+interprets binary `0` as idle and `1` as moving. That mapping conflicts with
+our operator-confirmed stopped elevation sample (`01`). It is a useful lead,
+not an established mapping for AzEl 2.013, and is not adopted here.
+
+## Origin and release status
+
+Extracted from the WaveScope RT-21 work, separating protocol/transport from
+equipment policy. The corresponding WaveScope adapter has not yet been
+switched to this development dependency. PyPI name availability, license
+selection and release workflow remain to be established before a package
+release; no license grant is asserted by this scaffold.

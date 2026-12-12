@@ -1,0 +1,76 @@
+{
+  "evidence_kind": "authorized read-only hardware observations, not illustrative responses",
+  "observed_date": "2026-12-12",
+  "transport_scope": "Raw TCP mapped to two independently attributed serial channels; private endpoints omitted.",
+  "operator_confirmed_stopped": true,
+  "operator_confirmed_headings_degrees": {"azimuth": 180.0, "elevation": 0.0},
+  "reported_model_version": {"azimuth": "AzEl 2.013", "elevation": "AzEl 2.013"},
+  "limits": [
+    "One complete binary-safe pass; no motion, stop, reset or configuration commands.",
+    "PCB generation, bridge/UART settings, calibrated limits and physical stopping behavior remain unverified.",
+    "The R21 prefix bytes and running/stopped mapping remain uninterpreted.",
+    "All replies arrived in one recv chunk each; fragmentation tests are synthetic."
+  ],
+  "examples": [
+    {
+      "axis": "azimuth",
+      "query_ascii": "R11;",
+      "sent_at": "2026-12-12T18:27:53.377681+00:00",
+      "received_at": "2026-12-12T18:27:53.435158+00:00",
+      "tx_hex": "52 31 31 3b",
+      "rx_escaped": "1\u0001AzEl 2.013;",
+      "rx_hex": "31 01 41 7a 45 6c 20 32 2e 30 31 33 3b",
+      "model_version": "AzEl 2.013"
+    },
+    {
+      "axis": "azimuth",
+      "query_ascii": "BI1;",
+      "sent_at": "2026-12-12T18:27:53.435238+00:00",
+      "received_at": "2026-12-12T18:27:53.478853+00:00",
+      "tx_hex": "42 49 31 3b",
+      "rx_escaped": "180.0;",
+      "rx_hex": "31 38 30 2e 30 3b",
+      "heading_degrees": 180.0
+    },
+    {
+      "axis": "azimuth",
+      "query_ascii": "R21;",
+      "sent_at": "2026-12-12T18:27:53.478930+00:00",
+      "received_at": "2026-12-12T18:27:53.528075+00:00",
+      "tx_hex": "52 32 31 3b",
+      "rx_escaped": "\u00010\u0000>180.0;",
+      "rx_hex": "01 30 00 3e 31 38 30 2e 30 3b",
+      "running": null
+    },
+    {
+      "axis": "elevation",
+      "query_ascii": "R11;",
+      "sent_at": "2026-12-12T18:27:53.530274+00:00",
+      "received_at": "2026-12-12T18:27:53.599251+00:00",
+      "tx_hex": "52 31 31 3b",
+      "rx_escaped": "1\u0001AzEl 2.013;",
+      "rx_hex": "31 01 41 7a 45 6c 20 32 2e 30 31 33 3b",
+      "model_version": "AzEl 2.013"
+    },
+    {
+      "axis": "elevation",
+      "query_ascii": "BI1;",
+      "sent_at": "2026-12-12T18:27:53.599327+00:00",
+      "received_at": "2026-12-12T18:27:53.649564+00:00",
+      "tx_hex": "42 49 31 3b",
+      "rx_escaped": " 0.0;",
+      "rx_hex": "20 30 2e 30 3b",
+      "heading_degrees": 0.0
+    },
+    {
+      "axis": "elevation",
+      "query_ascii": "R21;",
+      "sent_at": "2026-12-12T18:27:53.649642+00:00",
+      "received_at": "2026-12-12T18:27:53.720624+00:00",
+      "tx_hex": "52 32 31 3b",
+      "rx_escaped": "\u00010\u0001> 0.0;",
+      "rx_hex": "01 30 01 3e 20 30 2e 30 3b",
+      "running": null
+    }
+  ]
+}
