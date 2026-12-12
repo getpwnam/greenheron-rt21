@@ -107,7 +107,9 @@ not an established mapping for AzEl 2.013, and is not adopted here.
 ## Origin and release status
 
 Extracted from the WaveScope RT-21 work, separating protocol/transport from
-equipment policy. The corresponding WaveScope adapter has not yet been
-switched to this development dependency. PyPI name availability, license
-selection and release workflow remain to be established before a package
-release; no license grant is asserted by this scaffold.
+equipment policy. The library-backed equipment adapter and read-only position
+indicator are proposed in
+[getpwnam/wavescope#2124](https://github.com/getpwnam/wavescope/pull/2124).
+The projects remain separately packaged; WaveScope pins an immutable Git revision.
+PyPI name availability, license selection and release workflow remain to be
+established before a package release; no license grant is asserted by this scaffold.
