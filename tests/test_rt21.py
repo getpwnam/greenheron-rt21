@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from rt21 import TCP, Client, Options, RT21Error, Serial
+from rt21 import TCP, Client, Options, RT21Error, Serial, parse_status
 from rt21.protocol import FrameDecoder, parse_heading, parse_model, read_command
 from rt21.transport import ByteStream, query
 
@@ -18,7 +18,8 @@ FIXTURE = Path(__file__).parent / "fixtures/azel-2.013-stopped.json"
 
 
 def test_observed_fixtures_and_all_fragment_boundaries():
-    for item in json.loads(FIXTURE.read_text())["examples"]:
+    fixture = json.loads(FIXTURE.read_text())
+    for item in fixture["examples"]:
         frame = bytes.fromhex(item["rx_hex"])
         assert frame == item["rx_escaped"].encode("ascii")
         for boundary in range(len(frame) + 1):
@@ -29,10 +30,74 @@ def test_observed_fixtures_and_all_fragment_boundaries():
         elif item["query_ascii"] == "BI1;":
             assert parse_heading(frame) == item["heading_degrees"]
         else:
+            reply = parse_status(frame)
+            assert reply.raw_frame == frame
+            assert (
+                reply.raw_heading_deg
+                == fixture["operator_confirmed_headings_degrees"][item["axis"]]
+            )
+            assert reply.raw_status_code == (0 if item["axis"] == "azimuth" else 1)
             with pytest.raises(RT21Error, match="unsupported_query"):
                 read_command(item["query_ascii"])
             with pytest.raises(RT21Error):
                 parse_heading(frame)
+
+
+def test_status_transition_capture_and_fragmentation():
+    fixture = Path(__file__).parent / "fixtures/azel-2.013-azimuth-transition.json"
+    expected = {
+        ("elevation", 37): (0.0, 1),
+        ("elevation", 38): (0.0, 0),
+        ("azimuth", 65): (184.0, 0),
+        ("azimuth", 66): (184.0, 1),
+        ("azimuth", 76): (184.2, 1),
+        ("azimuth", 85): (186.1, 0),
+    }
+    for item in json.loads(fixture.read_text())["observations"]:
+        frame = bytes.fromhex(item["rx_hex"])
+        heading, status = expected[(item["axis"], item["sample"])]
+        for boundary in range(len(frame) + 1):
+            decoder = FrameDecoder()
+            frames = decoder.feed(frame[:boundary]) + decoder.feed(frame[boundary:])
+            assert frames == (frame,)
+            reply = parse_status(frames[0])
+            assert reply.raw_frame == frame
+            assert reply.raw_heading_deg == heading
+            assert reply.raw_status_code == status
+
+
+@pytest.mark.parametrize("status", [0, 1, 2, 3, 4, 5, 6, 10, 49, 255])
+def test_status_preserves_fault_unknown_and_control_bytes(status):
+    frame = b"\x010" + bytes([status]) + b">359.9;"
+    reply = parse_status(frame)
+    assert reply.raw_frame == frame
+    assert reply.raw_heading_deg == 359.9
+    assert reply.raw_status_code == status
+
+
+@pytest.mark.parametrize(
+    "frame,code",
+    [
+        (b"", "invalid_status_reply"),
+        (b"\x010", "invalid_status_reply"),
+        (b"0\x01>180.0;", "invalid_status_reply"),
+        (b"\x011\x01>180.0;", "invalid_status_reply"),
+        (b"\x010\x01\x00>180.0;", "invalid_status_reply"),
+        (b"\x010;>180.0;", "invalid_status_reply"),
+        (b"\x010\x01>180;", "invalid_status_reply"),
+        (b"\x010\x01>180.00;", "invalid_status_reply"),
+        (b"\x010\x01>  0.0;", "invalid_status_reply"),
+        (b"\x010\x01>-1.0;", "invalid_status_reply"),
+        (b"\x010\x01>nan;", "invalid_status_reply"),
+        (b"\x010\x01>180.0;\r\n", "invalid_status_reply"),
+        (b"\x010\x01>180.0;\x010\x00>180.0;", "invalid_status_reply"),
+        (b"\x010\x01>360.0;", "heading_out_of_range"),
+    ],
+)
+def test_status_rejects_unqualified_shapes_and_headings(frame, code):
+    with pytest.raises(RT21Error) as error:
+        parse_status(frame)
+    assert error.value.code == code
 
 
 @pytest.mark.parametrize(

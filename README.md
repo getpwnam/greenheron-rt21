@@ -66,15 +66,33 @@ Transport connectivity or a returned heading is not proof of stopping.
   one-to-three-digit number with optional single leading space and exactly one
   decimal place. Range 0.0–359.9. No integer fallback, trailing whitespace,
   arbitrary stripping of control bytes or signed elevation conversion.
-- `R21;` is deliberately not transmitted or interpreted. Captured responses
-  include binary bytes and an identical heading suffix, but the prefix fields
-  and running/stopped mapping remain unknown.
+- `R21;` is deliberately not transmitted. Offline `parse_status` accepts only
+  the captured `SOH / ASCII 0 / opaque byte / > / heading / ;` family, retaining
+  exact bytes and an uninterpreted status code. Running/stopped mapping remains
+  unqualified; no generic ASCII status format is guessed.
 
 The public client sends only `R11;` and `BI1;`. There is no arbitrary command
 console, movement, stop assurance, reset, calibration or EEPROM operation.
 Never use a bare semicolon for initialization: it is also a stop command.
 Freshness policy, per-axis health, physical calibration, resource ownership
 and application integration belong to the caller.
+
+## Offline raw-status parsing
+
+```python
+from rt21 import parse_status
+
+reply = parse_status(b"\x010\x01>184.2;")
+print(reply.raw_heading_deg, reply.raw_status_code, reply.raw_frame)
+```
+
+`StatusReply` is immutable. `raw_status_code` is the original octet, not a
+boolean or a qualified enum: fault-like and unknown codes are preserved without
+being labelled stopped. NUL and SOH-valued status bytes are not stripped.
+Malformed framing, extra replies, trailing line endings, unsupported precision
+and headings outside 0.0-359.9 raise classified `RT21Error`. Signed elevation
+and other prefix families remain unsupported rather than normalized or guessed.
+This pure parser performs no I/O; `Client` and the query whitelist are unchanged.
 
 ## Evidence
 
@@ -91,7 +109,12 @@ The exact captured prefixes were `01 30 00 3e` (azimuth) and `01 30 01 3e`
 neither the common ASCII `0` nor the differing binary byte can be equated to
 the manual's `1`/`2` status values. Axis/mode and movement flags are hypotheses,
 not decoded fields. A supervised running-state capture or vendor clarification
-is needed before exposing motion status.
+is needed before exposing motion status on both axes and in both directions.
+The later 2026-12-13 capture recorded azimuth changing from 184.0 to 186.1,
+with sustained status `01` followed by `00`, while unchanged elevation still
+produced isolated `01` pulses. The transition fixture preserves six exact
+samples with pinned WaveScope provenance; tests cover every split boundary.
+This supports lossless parsing, not a physical running/stopped interpretation.
 The [Az/El addendum](https://www.manualslib.com/manual/1481759/Green-Heron-Rt-21.html)
 describes separate boards and serial ports, not a complete `R21;` grammar.
 [Hamlib's RT-21 readback implementation](https://github.com/Hamlib/Hamlib/blob/195ed0154378d6a0d6413036e73a5a056d9e3243/rotators/rotorez/rotorez.c)

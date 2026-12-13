@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 
 class RT21Error(Exception):
@@ -46,6 +47,26 @@ def parse_heading(frame: bytes) -> float:
     if value > 359.9:
         raise RT21Error("heading_out_of_range")
     return value
+
+
+@dataclass(frozen=True)
+class StatusReply:
+    """Observed AzEl reply with opaque status, not physical motor-state assurance."""
+
+    raw_frame: bytes
+    raw_heading_deg: float
+    raw_status_code: int
+
+
+def parse_status(frame: bytes) -> StatusReply:
+    """Parse only the captured binary AzEl family; never infer running/stopped."""
+    if re.fullmatch(rb"\x010[^;]> ?[0-9]{1,3}\.[0-9];", frame) is None:
+        raise RT21Error("invalid_status_reply")
+    return StatusReply(
+        raw_frame=bytes(frame),
+        raw_heading_deg=parse_heading(frame[4:]),
+        raw_status_code=frame[2],
+    )
 
 
 def parse_model(frame: bytes) -> str:
