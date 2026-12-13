@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -37,6 +38,18 @@ def read_command(query: str) -> bytes:
     if query not in {"R11;", "BI1;"}:
         raise RT21Error("unsupported_query")
     return query.encode("ascii")
+
+
+def stage_command(heading_deg: float) -> bytes:
+    """Encode a tenths-grid target without the immediate-start CR variant."""
+    if (
+        type(heading_deg) not in (int, float)
+        or not math.isfinite(heading_deg)
+        or not 0 <= heading_deg <= 359.9
+        or abs(heading_deg * 10 - round(heading_deg * 10)) > 1e-9
+    ):
+        raise RT21Error("invalid_target")
+    return f"AP1{round(heading_deg * 10) / 10:05.1f};".encode("ascii")
 
 
 def parse_heading(frame: bytes) -> float:

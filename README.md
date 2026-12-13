@@ -66,13 +66,13 @@ Transport connectivity or a returned heading is not proof of stopping.
   one-to-three-digit number with optional single leading space and exactly one
   decimal place. Range 0.0–359.9. No integer fallback, trailing whitespace,
   arbitrary stripping of control bytes or signed elevation conversion.
-- `R21;` is deliberately not transmitted. Offline `parse_status` accepts only
+- Read-only `Client` does not transmit `R21;`. Offline `parse_status` accepts only
   the captured `SOH / ASCII 0 / opaque byte / > / heading / ;` family, retaining
   exact bytes and an uninterpreted status code. Running/stopped mapping remains
   unqualified; no generic ASCII status format is guessed.
 
 The public client sends only `R11;` and `BI1;`. There is no arbitrary command
-console, movement, stop assurance, reset, calibration or EEPROM operation.
+console, stop assurance, reset, calibration or EEPROM operation.
 Never use a bare semicolon for initialization: it is also a stop command.
 Freshness policy, per-axis health, physical calibration, resource ownership
 and application integration belong to the caller.
@@ -93,6 +93,23 @@ Malformed framing, extra replies, trailing line endings, unsupported precision
 and headings outside 0.0-359.9 raise classified `RT21Error`. Signed elevation
 and other prefix families remain unsupported rather than normalized or guessed.
 This pure parser performs no I/O; `Client` and the query whitelist are unchanged.
+
+## Explicit motion transport
+
+`MotionClient` is a separate opt-in subclass, not an automatic upgrade of
+`Client`. It adds `stage_heading(degrees)` (`AP1xxx.y;`, without CR), `start()`
+(`AM1;`), `stop()` (`ST1;`) and `read_status()` (`R21;`, opaque `StatusReply`).
+Targets must be finite, unsigned, within 0.0-359.9 and on the 0.1-degree grid.
+The caller must enforce installed mechanical limits, route safety, exclusive
+ownership and operation authority before dispatch.
+
+All methods share the same connection and transaction lock. Writes have bounded
+deadlines, return no device acknowledgement, and are never retried or replayed.
+A transport/protocol failure closes the channel; subsequent methods fail until
+the caller explicitly reconnects. Reconnection is not safe motion reconciliation.
+Construction, connection and shutdown never start or stop the motor.
+The transport cannot establish physical stopping or interpret raw status codes.
+There is no immediate-CR command, arbitrary console or heartbeat.
 
 ## Evidence
 

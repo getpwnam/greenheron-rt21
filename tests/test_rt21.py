@@ -10,8 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from rt21 import TCP, Client, Options, RT21Error, Serial, parse_status
-from rt21.protocol import FrameDecoder, parse_heading, parse_model, read_command
+from rt21 import TCP, Client, MotionClient, Options, RT21Error, Serial, parse_status
+from rt21.protocol import FrameDecoder, parse_heading, parse_model, read_command, stage_command
 from rt21.transport import ByteStream, query
 
 FIXTURE = Path(__file__).parent / "fixtures/azel-2.013-stopped.json"
@@ -203,7 +203,7 @@ def endpoint_server(transport, responses):
                     command += chunk
                 commands.append(command)
                 assert command == expected
-                for byte in response:
+                for byte in response or b"":
                     os.write(fd, bytes([byte]))
         except Exception as exc:
             errors.append(exc)
@@ -367,6 +367,72 @@ def test_transaction_lock_is_bounded_and_commands_are_read_only():
     for command in (";", "ST1;", "R21;", "AM1;", "AP1180.0;", "W00;", "AI1;"):
         with pytest.raises(RT21Error, match="unsupported_query"):
             read_command(command)
+
+
+@pytest.mark.parametrize("transport", ["tcp", "serial"])
+def test_opt_in_motion_commands_share_one_channel_with_status_reads(transport):
+    responses = [
+        (b"R11;", b"1\x01AzEl 2.013;"),
+        (b"AP1180.0;", None),
+        (b"AM1;", None),
+        (b"R21;", b"\x010\x01>180.0;"),
+        (b"ST1;", None),
+        (b"R21;", b"\x010\x00>180.0;"),
+    ]
+    with endpoint_server(transport, responses) as (endpoint, commands):
+        with MotionClient(endpoint) as client:
+            assert client.read_model() == "AzEl 2.013"
+            client.stage_heading(180)
+            client.start()
+            assert client.read_status().raw_status_code == 1
+            client.stop()
+            assert client.read_status().raw_status_code == 0
+        assert commands == [command for command, _ in responses]
+
+
+@pytest.mark.parametrize(
+    "heading,command",
+    [(0, b"AP1000.0;"), (-0.0, b"AP1000.0;"), (0.1, b"AP1000.1;"), (359.9, b"AP1359.9;")],
+)
+def test_stage_encoding_includes_padding_and_never_immediate_cr(heading, command):
+    assert stage_command(heading) == command
+
+
+@pytest.mark.parametrize("heading", [True, float("nan"), float("inf"), -0.1, 360, 180.05, "180"])
+def test_motion_target_validation_precedes_transport(heading):
+    client = MotionClient(TCP("127.0.0.1", 10001))
+    with pytest.raises(RT21Error, match="invalid_target"):
+        client.stage_heading(heading)
+
+
+def test_motion_write_failure_closes_without_reconnect_or_replay(monkeypatch):
+    commands, opened = [], []
+
+    class FailingStream:
+        def pending(self):
+            return False
+
+        def write(self, data, deadline):
+            commands.append(data)
+            raise RT21Error("write_timeout")
+
+        def close(self):
+            pass
+
+    def open_endpoint(endpoint, timeout):
+        opened.append(endpoint)
+        return FailingStream()
+
+    monkeypatch.setattr(TCP, "open", open_endpoint)
+    client = MotionClient(TCP("127.0.0.1", 10001))
+    client.connect()
+    with pytest.raises(RT21Error, match="write_timeout"):
+        client.start()
+    for command in (client.start, client.stop, client.read_status):
+        with pytest.raises(RT21Error, match="not_connected"):
+            command()
+    assert commands == [b"AM1;"]
+    assert len(opened) == 1
 
 
 @pytest.mark.parametrize(
