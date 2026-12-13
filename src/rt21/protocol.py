@@ -44,8 +44,8 @@ def stage_command(heading_deg: float) -> bytes:
     """Encode a tenths-grid target without the immediate-start CR variant."""
     if (
         type(heading_deg) not in (int, float)
-        or not math.isfinite(heading_deg)
         or not 0 <= heading_deg <= 359.9
+        or not math.isfinite(heading_deg)
         or abs(heading_deg * 10 - round(heading_deg * 10)) > 1e-9
     ):
         raise RT21Error("invalid_target")

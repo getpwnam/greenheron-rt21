@@ -398,7 +398,9 @@ def test_stage_encoding_includes_padding_and_never_immediate_cr(heading, command
     assert stage_command(heading) == command
 
 
-@pytest.mark.parametrize("heading", [True, float("nan"), float("inf"), -0.1, 360, 180.05, "180"])
+@pytest.mark.parametrize(
+    "heading", [True, float("nan"), float("inf"), -0.1, 360, 180.05, "180", 10**1000]
+)
 def test_motion_target_validation_precedes_transport(heading):
     client = MotionClient(TCP("127.0.0.1", 10001))
     with pytest.raises(RT21Error, match="invalid_target"):
