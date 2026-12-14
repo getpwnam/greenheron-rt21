@@ -93,6 +93,10 @@ class Client:
 class MotionClient(Client):
     """Explicit opt-in command transport; writes are not device acknowledgements."""
 
+    def __enter__(self) -> MotionClient:
+        super().__enter__()
+        return self
+
     def read_status(self) -> StatusReply:
         return self._transaction(lambda stream: parse_status(_query(stream, b"R21;", self.options)))
 
