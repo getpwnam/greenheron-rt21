@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from dataclasses import dataclass
 
 
 class RT21Error(Exception):
@@ -38,6 +40,18 @@ def read_command(query: str) -> bytes:
     return query.encode("ascii")
 
 
+def stage_command(heading_deg: float) -> bytes:
+    """Encode a tenths-grid target without the immediate-start CR variant."""
+    if (
+        type(heading_deg) not in (int, float)
+        or not 0 <= heading_deg <= 359.9
+        or not math.isfinite(heading_deg)
+        or abs(heading_deg * 10 - round(heading_deg * 10)) > 1e-9
+    ):
+        raise RT21Error("invalid_target")
+    return f"AP1{round(heading_deg * 10) / 10:05.1f};".encode("ascii")
+
+
 def parse_heading(frame: bytes) -> float:
     """Return raw controller degrees, never physical position/settling assurance."""
     if re.fullmatch(rb"(?:\x01[0-9]{3}| ?[0-9]{1,3})\.[0-9];", frame) is None:
@@ -46,6 +60,26 @@ def parse_heading(frame: bytes) -> float:
     if value > 359.9:
         raise RT21Error("heading_out_of_range")
     return value
+
+
+@dataclass(frozen=True)
+class StatusReply:
+    """Observed AzEl reply with opaque status, not physical motor-state assurance."""
+
+    raw_frame: bytes
+    raw_heading_deg: float
+    raw_status_code: int
+
+
+def parse_status(frame: bytes) -> StatusReply:
+    """Parse only the captured binary AzEl family; never infer running/stopped."""
+    if re.fullmatch(rb"\x010[^;]> ?[0-9]{1,3}\.[0-9];", frame) is None:
+        raise RT21Error("invalid_status_reply")
+    return StatusReply(
+        raw_frame=bytes(frame),
+        raw_heading_deg=parse_heading(frame[4:]),
+        raw_status_code=frame[2],
+    )
 
 
 def parse_model(frame: bytes) -> str:

@@ -157,7 +157,10 @@ class Serial:
 
 
 def query(stream: ByteStream, command: str, options: Options) -> bytes:
-    data = read_command(command)
+    return _query(stream, read_command(command), options)
+
+
+def _query(stream: ByteStream, data: bytes, options: Options) -> bytes:
     if stream.pending():
         stream.read(1, time.monotonic() + options.read_timeout_s)
         raise RT21Error("unsolicited_input")

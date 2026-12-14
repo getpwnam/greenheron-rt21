@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from typing import TypeVar
 
-from .protocol import RT21Error, parse_heading, parse_model
-from .transport import TCP, ByteStream, Options, Serial, query
+from .protocol import (
+    RT21Error,
+    StatusReply,
+    parse_heading,
+    parse_model,
+    parse_status,
+    stage_command,
+)
+from .transport import TCP, ByteStream, Options, Serial, _query, query
 
 T = TypeVar("T")
 
@@ -53,12 +61,15 @@ class Client:
             self._lock.release()
 
     def _read(self, command: str, parser: Callable[[bytes], T]) -> T:
+        return self._transaction(lambda stream: parser(query(stream, command, self.options)))
+
+    def _transaction(self, callback: Callable[[ByteStream], T]) -> T:
         self._acquire()
         try:
             if self._stream is None:
                 raise RT21Error("not_connected")
             try:
-                return parser(query(self._stream, command, self.options))
+                return callback(self._stream)
             except BaseException:
                 self._close()
                 raise
@@ -77,3 +88,34 @@ class Client:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+class MotionClient(Client):
+    """Explicit opt-in command transport; writes are not device acknowledgements."""
+
+    def __enter__(self) -> MotionClient:
+        super().__enter__()
+        return self
+
+    def read_status(self) -> StatusReply:
+        return self._transaction(lambda stream: parse_status(_query(stream, b"R21;", self.options)))
+
+    def _write(self, data: bytes) -> None:
+        def send(stream: ByteStream) -> None:
+            if stream.pending():
+                raise RT21Error("unsolicited_input")
+            stream.write(data, time.monotonic() + self.options.write_timeout_s)
+
+        self._transaction(send)
+
+    def stage_heading(self, heading_deg: float) -> None:
+        """Stage once, without starting. Mechanical limits are the caller's responsibility."""
+        self._write(stage_command(heading_deg))
+
+    def start(self) -> None:
+        """Start the staged target once. Never use as a heartbeat."""
+        self._write(b"AM1;")
+
+    def stop(self) -> None:
+        """Request short-ramp stopping once, not proof of physical stopping."""
+        self._write(b"ST1;")

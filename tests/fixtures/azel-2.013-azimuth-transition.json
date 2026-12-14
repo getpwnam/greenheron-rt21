@@ -1,0 +1,42 @@
+{
+  "evidence_kind": "sanitized exact-byte hardware capture excerpt; running-state semantics unqualified",
+  "source_fixture": "https://github.com/getpwnam/wavescope/blob/d40b690b40eb2e3e7d99e6435672696c4b3b61d6/fixtures/rt21/azel-2.013-azimuth-transition.json",
+  "observations": [
+    {
+      "axis": "elevation",
+      "sample": 37,
+      "rx_at": "2026-12-13T20:49:51.272416+00:00",
+      "rx_hex": "01 30 01 3e 20 30 2e 30 3b"
+    },
+    {
+      "axis": "elevation",
+      "sample": 38,
+      "rx_at": "2026-12-13T20:49:51.754223+00:00",
+      "rx_hex": "01 30 00 3e 20 30 2e 30 3b"
+    },
+    {
+      "axis": "azimuth",
+      "sample": 65,
+      "rx_at": "2026-12-13T20:50:05.234971+00:00",
+      "rx_hex": "01 30 00 3e 31 38 34 2e 30 3b"
+    },
+    {
+      "axis": "azimuth",
+      "sample": 66,
+      "rx_at": "2026-12-13T20:50:05.765655+00:00",
+      "rx_hex": "01 30 01 3e 31 38 34 2e 30 3b"
+    },
+    {
+      "axis": "azimuth",
+      "sample": 76,
+      "rx_at": "2026-12-13T20:50:10.764277+00:00",
+      "rx_hex": "01 30 01 3e 31 38 34 2e 32 3b"
+    },
+    {
+      "axis": "azimuth",
+      "sample": 85,
+      "rx_at": "2026-12-13T20:50:15.279633+00:00",
+      "rx_hex": "01 30 00 3e 31 38 36 2e 31 3b"
+    }
+  ]
+}
