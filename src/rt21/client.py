@@ -100,21 +100,28 @@ class MotionClient(Client):
     def read_status(self) -> StatusReply:
         return self._transaction(lambda stream: parse_status(_query(stream, b"R21;", self.options)))
 
-    def _write(self, data: bytes) -> None:
+    def _write(self, data: bytes, *, before_write: Callable[[], None] | None = None) -> None:
         def send(stream: ByteStream) -> None:
             if stream.pending():
                 raise RT21Error("unsolicited_input")
-            stream.write(data, time.monotonic() + self.options.write_timeout_s)
+            deadline = time.monotonic() + self.options.write_timeout_s
+            if before_write is None:
+                stream.write(data, deadline)
+            else:
+                before_write()
+                stream.write(data, deadline, before_write=before_write)
 
         self._transaction(send)
 
-    def stage_heading(self, heading_deg: float) -> None:
+    def stage_heading(
+        self, heading_deg: float, *, before_write: Callable[[], None] | None = None
+    ) -> None:
         """Stage once, without starting. Mechanical limits are the caller's responsibility."""
-        self._write(stage_command(heading_deg))
+        self._write(stage_command(heading_deg), before_write=before_write)
 
-    def start(self) -> None:
+    def start(self, *, before_write: Callable[[], None] | None = None) -> None:
         """Start the staged target once. Never use as a heartbeat."""
-        self._write(b"AM1;")
+        self._write(b"AM1;", before_write=before_write)
 
     def stop(self) -> None:
         """Request short-ramp stopping once, not proof of physical stopping."""

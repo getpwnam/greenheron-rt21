@@ -437,6 +437,77 @@ def test_motion_write_failure_closes_without_reconnect_or_replay(monkeypatch):
     assert len(opened) == 1
 
 
+def test_motion_guard_rechecks_after_transaction_lock_wait():
+    client = MotionClient(TCP("127.0.0.1", 10001), options=Options(read_timeout_s=1))
+    local, peer = socket.socketpair()
+    client._stream = ByteStream(local.fileno(), local)
+    entered, errors = threading.Event(), []
+    canceled = False
+
+    def guard():
+        if canceled:
+            raise RT21Error("canceled")
+
+    acquire = client._acquire
+
+    def waiting():
+        entered.set()
+        acquire()
+
+    client._acquire = waiting
+
+    def start():
+        try:
+            client.start(before_write=guard)
+        except RT21Error as exc:
+            errors.append(exc.code)
+
+    client._lock.acquire()
+    thread = threading.Thread(target=start)
+    thread.start()
+    try:
+        assert entered.wait(1)
+        canceled = True
+    finally:
+        client._lock.release()
+        thread.join(2)
+    try:
+        assert not thread.is_alive()
+        assert errors == ["canceled"]
+        assert peer.recv(1) == b""
+        assert client._stream is None
+    finally:
+        client.close()
+        peer.close()
+
+
+def test_write_guard_rechecks_after_writable_wait_before_partial_write(monkeypatch):
+    local, peer = socket.socketpair()
+    stream = ByteStream(local.fileno(), local)
+    writes, checks = [], []
+    canceled = False
+
+    def wait(**kwargs):
+        nonlocal canceled
+        canceled = bool(writes)
+
+    def guard():
+        checks.append(canceled)
+        if canceled:
+            raise RT21Error("canceled")
+
+    monkeypatch.setattr(stream, "_wait", wait)
+    monkeypatch.setattr("rt21.transport.os.write", lambda fd, data: writes.append(data) or 1)
+    try:
+        with pytest.raises(RT21Error, match="canceled"):
+            stream.write(b"AM1;", time.monotonic() + 1, before_write=guard)
+        assert writes == [b"AM1;"]
+        assert checks == [False, True]
+    finally:
+        stream.close()
+        peer.close()
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [

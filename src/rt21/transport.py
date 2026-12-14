@@ -8,6 +8,7 @@ import os
 import select
 import socket
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .protocol import FrameDecoder, RT21Error, read_command
@@ -63,10 +64,14 @@ class ByteStream:
     def pending(self) -> bool:
         return bool(select.select([self.fd], [], [], 0)[0])
 
-    def write(self, data: bytes, deadline: float) -> None:
+    def write(
+        self, data: bytes, deadline: float, *, before_write: Callable[[], None] | None = None
+    ) -> None:
         offset = 0
         while offset < len(data):
             self._wait(write=True, deadline=deadline)
+            if before_write is not None:
+                before_write()
             try:
                 count = os.write(self.fd, data[offset:])
             except BlockingIOError:

@@ -111,6 +111,12 @@ Construction, connection and shutdown never start or stop the motor.
 The transport cannot establish physical stopping or interpret raw status codes.
 There is no immediate-CR command, arbitrary console or heartbeat.
 
+`stage_heading` and `start` accept an optional `before_write` callback. It
+revalidates caller authority, cancellation and deadlines after acquiring the
+transaction lock and again after each writable wait, before every partial write.
+An exception aborts and closes the channel without replay; a partially written
+command remains uncertain. Stop requests are not blocked by this movement guard.
+
 ## Evidence
 
 The sanitized fixture contains the authorized 2026-12-12 stopped-axis capture:
