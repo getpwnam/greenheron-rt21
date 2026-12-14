@@ -72,6 +72,8 @@ class ByteStream:
             self._wait(write=True, deadline=deadline)
             if before_write is not None:
                 before_write()
+                if time.monotonic() >= deadline:
+                    raise RT21Error("write_timeout")
             try:
                 count = os.write(self.fd, data[offset:])
             except BlockingIOError:
