@@ -229,7 +229,7 @@ class _Axis:
                     # Modern AzEl's explicit BI1 reply may wrap a signed R21 elevation.
                     if self.action != "heading" or profile is not FirmwareProfile.MODERN_AZEL:
                         self._observe(heading, now, transcript)
-                    self.next_poll = now + self.poll_s
+                        self.next_poll = now + self.poll_s
                     if self.action == "heading":
                         transcript.append(f"{label}: Heading: {heading:.1f} deg")
             self.future = None
