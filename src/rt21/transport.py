@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 from .protocol import FrameDecoder, RT21Error, read_command
 
+Trace = Callable[[str, bytes], None]
+
 
 @dataclass(frozen=True)
 class Options:
@@ -38,6 +40,7 @@ class ByteStream:
     def __init__(self, fd: int, connection: socket.socket | None = None) -> None:
         self.fd = fd
         self.connection = connection
+        self.trace: Trace | None = None
 
     def close(self) -> None:
         if self.connection is not None:
@@ -68,19 +71,23 @@ class ByteStream:
         self, data: bytes, deadline: float, *, before_write: Callable[[], None] | None = None
     ) -> None:
         offset = 0
-        while offset < len(data):
-            self._wait(write=True, deadline=deadline)
-            if before_write is not None:
-                before_write()
-                if time.monotonic() >= deadline:
-                    raise RT21Error("write_timeout")
-            try:
-                count = os.write(self.fd, data[offset:])
-            except BlockingIOError:
-                continue
-            if count == 0:
-                raise RT21Error("eof")
-            offset += count
+        try:
+            while offset < len(data):
+                self._wait(write=True, deadline=deadline)
+                if before_write is not None:
+                    before_write()
+                    if time.monotonic() >= deadline:
+                        raise RT21Error("write_timeout")
+                try:
+                    count = os.write(self.fd, data[offset:])
+                except BlockingIOError:
+                    continue
+                if count == 0:
+                    raise RT21Error("eof")
+                offset += count
+        finally:
+            if self.trace is not None and offset:
+                self.trace("SEND", bytes(data[:offset]))
 
     def read(self, size: int, deadline: float) -> bytes:
         while True:
@@ -168,23 +175,34 @@ def query(stream: ByteStream, command: str, options: Options) -> bytes:
 
 
 def _query(stream: ByteStream, data: bytes, options: Options) -> bytes:
-    if stream.pending():
-        stream.read(1, time.monotonic() + options.read_timeout_s)
-        raise RT21Error("unsolicited_input")
-    stream.write(data, time.monotonic() + options.write_timeout_s)
-    deadline = time.monotonic() + options.read_timeout_s
-    decoder = FrameDecoder(options.max_frame_bytes)
-    while True:
-        frames = decoder.feed(stream.read(options.max_frame_bytes + 1, deadline))
-        if frames:
-            if len(frames) != 1 or decoder.buffer:
-                raise RT21Error("unsolicited_input")
-            if stream.pending():
-                try:
-                    stream.read(1, deadline)
-                except RT21Error as exc:
-                    if exc.code != "eof":
-                        raise
-                else:
+    received = bytearray()
+
+    def read(deadline: float) -> bytes:
+        chunk = stream.read(options.max_frame_bytes + 1, deadline)
+        received.extend(chunk)
+        return chunk
+
+    try:
+        if stream.pending():
+            read(time.monotonic() + options.read_timeout_s)
+            raise RT21Error("unsolicited_input")
+        stream.write(data, time.monotonic() + options.write_timeout_s)
+        deadline = time.monotonic() + options.read_timeout_s
+        decoder = FrameDecoder(options.max_frame_bytes)
+        while True:
+            frames = decoder.feed(read(deadline))
+            if frames:
+                if len(frames) != 1 or decoder.buffer:
                     raise RT21Error("unsolicited_input")
-            return frames[0]
+                if stream.pending():
+                    try:
+                        read(deadline)
+                    except RT21Error as exc:
+                        if exc.code != "eof":
+                            raise
+                    else:
+                        raise RT21Error("unsolicited_input")
+                return frames[0]
+    finally:
+        if stream.trace is not None and received:
+            stream.trace("RECV", bytes(received))

@@ -1,6 +1,5 @@
 {
   "evidence_kind": "sanitized exact-byte hardware capture excerpt; running-state semantics unqualified",
-  "source_fixture": "https://github.com/getpwnam/wavescope/blob/d40b690b40eb2e3e7d99e6435672696c4b3b61d6/fixtures/rt21/azel-2.013-azimuth-transition.json",
   "observations": [
     {
       "axis": "elevation",

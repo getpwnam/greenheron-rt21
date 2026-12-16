@@ -1,7 +1,7 @@
 # greenheron-rt21
 
 Independent, pre-alpha Python library for read-only Green Heron RT-21 and
-RT-21 Az/El observations. No WaveScope or third-party runtime dependencies.
+RT-21 Az/El observations. It has no runtime dependencies.
 Python 3.11+, POSIX (including Linux); no Windows transport support yet.
 Source: [getpwnam/greenheron-rt21](https://github.com/getpwnam/greenheron-rt21).
 The Python import is `rt21`; the distribution name is `greenheron-rt21`.
@@ -17,6 +17,115 @@ uv pip install --python .venv/bin/python3 -e '.[test]'
 .venv/bin/python3 -m pytest -q
 .venv/bin/python3 -m ruff check .
 ```
+
+## Read-only terminal console
+
+Run `rt21-console` in an interactive POSIX terminal (at least 32 columns by
+6 rows for one axis or 8 rows for both) after confirming exclusive ownership
+of each channel, idle hardware,
+operator supervision and an independent local stop. The TCP example uses a
+documentation address; replace it only with an authorized endpoint.
+
+```sh
+.venv/bin/rt21-console --az tcp://192.0.2.10:10001
+.venv/bin/rt21-console --az tcp://192.0.2.10:10001 --el /dev/ttyUSB0 --baud 4800
+```
+
+Specify either axis or both, using a distinct endpoint for each. TCP accepts
+a hostname or IP address (bracket IPv6 addresses); hostnames are resolved at
+startup. Direct serial accepts POSIX device paths such as `/dev/ttyUSB0`
+or `/dev/serial/by-id/...`. `COM` ports are recognized but not supported by the
+POSIX-only transport. `--baud` applies to all configured serial endpoints.
+
+The status strip puts each axis's model/firmware and status on its header,
+above the controller-reported heading. Each axis is polled independently about
+once a second; use `--poll SECONDS` or the `poll SECONDS` command to choose an
+interval from 0.1 to 60 seconds (`poll` alone shows the current interval).
+The verified firmware versions below use `R21;` to get heading and status in
+one reply. Recognized model strings with unverified versions use `BI1;` for
+heading only and show `Motor: Unknown`. The console labels `01` as
+`Controller: Busy`: the busy handler can answer even when the heading is
+unchanged. The first status
+and subsequent changes are logged in the transcript even with debug off, so
+sampled pulses remain visible. Pulses between polls can be missed.
+`Position changing` means the last two heading readings differ. Neither heading
+changes nor controller status prove that a motor is running or stopped.
+
+Type `model` (`R11;`), `heading` (`BI1;`), or `help`. Use Up/Down to recall
+recent commands and `quit`/`q`, Ctrl-D, or Ctrl-C to exit. Queries apply to all connected
+axes. On AzEl 2.013, the explicit `heading` command logs the unsigned `BI1;`
+reading without replacing the live `R21;` sample, which can be signed.
+If a query fails, the console clears that axis's readings and stops
+polling it until you explicitly enter `connect`.
+No arbitrary commands, motion, or configuration operations are available.
+Type `clear` or `cls` to clear the scrollback without clearing the live status
+or command history.
+
+Start with `--debug`, or type `debug`, `debug on`, or `debug off`, to show the
+bytes of each transaction in the transcript as hex with a printable-ASCII
+column, for example `AZ SEND 52 32 31 3b |R21;|`. Background polls are
+included. RECV shows every byte read during the query, including unexpected
+data read before the connection is closed. Debug mode also shows the raw status
+code and the age of the last heading reading in the status strip.
+
+Start with `--timestamps`, or use `timestamps [on|off]` (alias `ts [on|off]`),
+to prefix each log line with its local arrival time
+(`HH:MM:SS.mmm`). Lines are stamped when logged, so toggling also applies to
+existing history.
+
+### Watching an expected move
+
+`watch AXIS TARGET TIMEOUT TOLERANCE` declares a target locally. It **does
+not move the antenna**, send extra queries, or stop the motor. For example:
+
+```text
+watch az 185.0 5 0.5
+watch el -5.0 8 0.2
+watch az off
+```
+
+Each axis has its own watch. Target and tolerance are in degrees; timeout is
+in seconds. Both timeout and tolerance are required. Select a timeout longer
+than the polling interval and the longest expected gap between heading
+changes, including startup, slow pulses and deceleration. The numbers above
+are examples, not hardware defaults. Repeating `watch` replaces that axis's
+target. `off` cancels only the watch.
+
+The first fresh sample starts the timer. Each change resets it, even if the
+heading is moving away. An unchanged reading at or beyond the timeout, outside
+tolerance, produces **Suspected stall**. Monitoring continues so a later
+change can clear the warning. The first sample within tolerance ends the
+watch; this does not confirm settling or stopping. The live heading line
+shows the active watch state and the transcript logs transitions. Losing the
+connection or changing model cancels the watch.
+
+The watchdog cannot distinguish a stall from lost pulse feedback, a canceled
+move, or a move that never started. Jitter can mask a stall. Controller busy
+status alone neither arms nor resets it.
+
+### Library watchdog
+
+`MovementWatchdog` performs no I/O. Create one per expected move and pass
+fresh readings from your existing polling loop. For example, using simulated
+samples with monotonic timestamps:
+
+```python
+from rt21 import MovementWatchdog, MoveState
+
+watch = MovementWatchdog(axis="az", target_deg=0.2, timeout_s=5, tolerance_deg=0.1)
+watch.observe(359.0, now=10)
+assert watch.observe(359.0, now=15) is MoveState.SUSPECTED_STALL
+assert watch.observe(0.2, now=16) is MoveState.ARRIVED
+```
+
+Omit `now` to use the monotonic clock. Only fresh observations advance the
+watch; never feed cached values while disconnected. Discard the watch on
+lost telemetry, cancellation or retargeting. Azimuth uses shortest angular
+distance across north, not the controller's planned route. Elevation compares
+linearly: keep the target and readings in the same signed or unsigned
+representation. Use `read_status().raw_heading_deg` for signed AzEl 2.013
+readings after `read_model()`. The watchdog does not change motion commands
+or replace the controller's protection.
 
 ## Read-only use
 
@@ -57,22 +166,40 @@ EOF after a complete response is accepted. A later reply arriving after the
 queue check cannot be ruled out. Serial reconnects may retain delayed data.
 Transport connectivity or a returned heading is not proof of stopping.
 
+Pass `trace=callback` to `Client` or `MotionClient` to observe wire bytes for
+debugging. The callback receives `("SEND", bytes)` for each write, including
+any partial write before a failure, and `("RECV", bytes)` once per query with
+every byte read, including rejected unexpected data. It is called on the
+transaction thread while the lock is held, so keep it fast and non-raising.
+
 ## Supported wire variants
 
-- Model: the manual-derived `SOH RT-21 Version X.Y ;` form (no surrounding
-  spaces/quotes), or observed `1 SOH AzEl 2.013 ;` with the same exact framing
-  and a numeric version. Returned text excludes framing bytes.
+See the [AzEl 2.013 serial protocol map](docs/azel-2.013-serial.md) for
+firmware-specific framing and commands. `R11;` can go unanswered while busy
+on all four sampled versions.
+
+| Model returned by `read_model()` | `R21;` field after SOH, before raw status | Heading | Console status codes |
+|---|---|---|---|
+| `AzEl/RT-21 1.03`, `AzEl/RT-21 1.04` | ASCII `0` | Unsigned | `00` Normal, `01` Busy |
+| `AzEl 2.013` | ASCII `0` | Can be signed in elevation mode | `00` Normal, `01` Busy, `09` Busy (auto-calibration) |
+| `RT-21 4.13.2` | ASCII decimal field of variable width | Unsigned | `00` Normal, `01` Busy, `02`–`05` fault mappings |
+
+- Model replies from these images are `1`, SOH, model text, `;`. The
+  manual-derived `SOH RT-21 Version X.Y ;` form is also accepted. Returned text
+  excludes framing bytes. Only the exact identities in the table select a
+  firmware profile; a recognized model family alone is not enough.
 - Heading: the manual-derived SOH plus three digits and tenths, or an unprefixed
   one-to-three-digit number with optional single leading space and exactly one
   decimal place. Range 0.0–359.9. No integer fallback, trailing whitespace,
   arbitrary stripping of control bytes or signed elevation conversion.
-- Read-only `Client` does not transmit `R21;`. Offline `parse_status` accepts only
-  the captured `SOH / ASCII 0 / opaque byte / > / heading / ;` family, retaining
-  exact bytes and an uninterpreted status code. Running/stopped mapping remains
-  unqualified; no generic ASCII status format is guessed.
+- `Client.read_status()` sends `R21;`. Call `read_model()` on the same connection
+  first to select that model's reply format. Without a verified model, an
+  explicit status query retains the original unsigned ASCII-`0` reply parser.
+  The raw frame and status octet are preserved. No status is proof of movement,
+  stopping, or the absence of a fault.
 
-The public client sends only `R11;` and `BI1;`. There is no arbitrary command
-console, stop assurance, reset, calibration or EEPROM operation.
+The read-only client and console send only `R11;`, `BI1;`, and `R21;`. There is no
+arbitrary command passthrough, stop assurance, reset, calibration or EEPROM operation.
 Never use a bare semicolon for initialization: it is also a stop command.
 Freshness policy, per-axis health, physical calibration, resource ownership
 and application integration belong to the caller.
@@ -84,21 +211,25 @@ from rt21 import parse_status
 
 reply = parse_status(b"\x010\x01>184.2;")
 print(reply.raw_heading_deg, reply.raw_status_code, reply.raw_frame)
+
+elevation = parse_status(b"\x010\x09>-5.0;", model="AzEl 2.013")
+print(elevation.raw_heading_deg)
 ```
 
 `StatusReply` is immutable. `raw_status_code` is the original octet, not a
 boolean or a qualified enum: fault-like and unknown codes are preserved without
 being labelled stopped. NUL and SOH-valued status bytes are not stripped.
 Malformed framing, extra replies, trailing line endings, unsupported precision
-and headings outside 0.0-359.9 raise classified `RT21Error`. Signed elevation
-and other prefix families remain unsupported rather than normalized or guessed.
-This pure parser performs no I/O; `Client` and the query whitelist are unchanged.
+and headings outside the selected wire format's range raise classified
+`RT21Error`. Signed elevation and the standard decimal prefix require the
+matching model; neither is inferred from the reply. This pure parser performs
+no I/O; `Client.read_status()` uses the same parser.
 
 ## Explicit motion transport
 
 `MotionClient` is a separate opt-in subclass, not an automatic upgrade of
 `Client`. It adds `stage_heading(degrees)` (`AP1xxx.y;`, without CR), `start()`
-(`AM1;`), `stop()` (`ST1;`) and `read_status()` (`R21;`, opaque `StatusReply`).
+(`AM1;`) and `stop()` (`ST1;`). It inherits `read_status()` from `Client`.
 Targets must be finite, unsigned, within 0.0-359.9 and on the 0.1-degree grid.
 The caller must enforce installed mechanical limits, route safety, exclusive
 ownership and operation authority before dispatch.
@@ -130,32 +261,23 @@ Az/El binary prefix. Both axes were stopped, yet one prefix byte differed.
 The exact captured prefixes were `01 30 00 3e` (azimuth) and `01 30 01 3e`
 (elevation), each followed by its `BI1;` heading reply. ASCII `0` is `30`;
 neither the common ASCII `0` nor the differing binary byte can be equated to
-the manual's `1`/`2` status values. Axis/mode and movement flags are hypotheses,
-not decoded fields. A supervised running-state capture or vendor clarification
-is needed before exposing motion status on both axes and in both directions.
+the manual's `1`/`2` status values. The AzEl 2.013 firmware supplies `00`
+in normal dispatch, `01` in busy dispatch, and `09` in busy dispatch with
+the auto-calibration flag set. Standard 4.13.2 maps `02` to no motion, `03` to
+pot calibration error (mapping exists, but reachability was not established),
+`04` to pot out of range, and `05` to counter range error. The console only
+uses these fault labels for that standard firmware profile. The other firmware
+variants were analyzed statically, not verified on hardware.
 The later 2026-12-13 capture recorded azimuth changing from 184.0 to 186.1,
 with sustained status `01` followed by `00`, while unchanged elevation still
 produced isolated `01` pulses. The transition fixture preserves six exact
-samples with pinned WaveScope provenance; tests cover every split boundary.
-This supports lossless parsing, not a physical running/stopped interpretation.
+samples; tests cover every split boundary.
+That is why the display reports controller status rather than treating it as
+physical running/stopped evidence.
 The [Az/El addendum](https://www.manualslib.com/manual/1481759/Green-Heron-Rt-21.html)
 describes separate boards and serial ports, not a complete `R21;` grammar.
-[Hamlib's RT-21 readback implementation](https://github.com/Hamlib/Hamlib/blob/195ed0154378d6a0d6413036e73a5a056d9e3243/rotators/rotorez/rotorez.c)
-independently documents unprefixed, space-padded tenths replies. No code from
-external controller projects was copied.
 
-The [usa4148/rt21-controller decoder](https://github.com/usa4148/rt21-controller/blob/80404011bd7ab84ed68f228b42a004258f5f7775/rt21_web.py#L375)
-reports the same binary shape on a different firmware/bridge combination and
-interprets binary `0` as idle and `1` as moving. That mapping conflicts with
-our operator-confirmed stopped elevation sample (`01`). It is a useful lead,
-not an established mapping for AzEl 2.013, and is not adopted here.
+## Release status
 
-## Origin and release status
-
-Extracted from the WaveScope RT-21 work, separating protocol/transport from
-equipment policy. The library-backed equipment adapter and read-only position
-indicator are proposed in
-[getpwnam/wavescope#2124](https://github.com/getpwnam/wavescope/pull/2124).
-The projects remain separately packaged; WaveScope pins an immutable Git revision.
 PyPI name availability, license selection and release workflow remain to be
 established before a package release; no license grant is asserted by this scaffold.
