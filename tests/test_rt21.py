@@ -1,20 +1,112 @@
+import curses
 import errno
 import json
+import math
 import os
+import re
 import select
 import socket
 import threading
 import time
-from contextlib import contextmanager
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
 
-from rt21 import TCP, Client, MotionClient, Options, RT21Error, Serial, parse_status
+from rt21 import (
+    TCP,
+    Client,
+    MotionClient,
+    MovementWatchdog,
+    MoveState,
+    Options,
+    RT21Error,
+    Serial,
+    parse_status,
+)
+from rt21.console import _Axis, _parse_endpoint, _run, _Transcript, _watch_command, main
 from rt21.protocol import FrameDecoder, parse_heading, parse_model, read_command, stage_command
 from rt21.transport import ByteStream, query
 
 FIXTURE = Path(__file__).parent / "fixtures/azel-2.013-stopped.json"
+
+
+def test_watchdog_uses_time_since_last_change_and_recovers():
+    watch = MovementWatchdog(axis="az", target_deg=0.2, timeout_s=5, tolerance_deg=0.1)
+    assert watch.observe(358, now=10) is MoveState.WAITING
+    assert watch.observe(359, now=14) is MoveState.APPROACHING
+    assert watch.observe(359, now=18.99) is MoveState.WAITING
+    assert watch.observe(359, now=19) is MoveState.SUSPECTED_STALL
+    assert watch.observe(358, now=20) is MoveState.MOVING_AWAY
+    assert watch.observe(0, now=21) is MoveState.APPROACHING
+    assert watch.observe(0.3, now=22) is MoveState.ARRIVED
+    assert watch.observe(1, now=40) is MoveState.ARRIVED
+
+
+def test_watchdog_only_wraps_azimuth_and_validates_samples():
+    az = MovementWatchdog(axis="az", target_deg=0, timeout_s=1, tolerance_deg=0.1)
+    assert az.observe(359.9) is MoveState.ARRIVED
+    el = MovementWatchdog(axis="el", target_deg=-5, timeout_s=1, tolerance_deg=0)
+    assert el.observe(355, now=1) is MoveState.WAITING
+    with pytest.raises(ValueError):
+        el.observe(-5, now=0)
+    with pytest.raises(ValueError):
+        el.observe(math.nan, now=2)
+    assert el.observe(355, now=2) is MoveState.SUSPECTED_STALL
+    assert el.observe(-5, now=3) is MoveState.ARRIVED
+
+
+@pytest.mark.parametrize("args", ["-1 5 1", "10 0 1", "10 nan 1", "10 5 -1", "10 5", "10"])
+def test_invalid_watch_command_preserves_active_watch(args):
+    axis = _Axis("az", Client(TCP("127.0.0.1", 10001)), model="AzEl 2.013")
+    transcript = _Transcript()
+    _watch_command("watch az 10 5 1", [axis], transcript)
+    original = axis.watch
+    with pytest.raises(ValueError):
+        _watch_command(f"watch az {args}", [axis], transcript)
+    assert axis.watch is original
+    _watch_command("watch az off", [axis], transcript)
+    assert axis.watch is None
+
+
+def test_console_watch_uses_existing_polls_only_and_cancels_on_disconnect():
+    responses = [
+        (b"R21;", b"\x010\x01> 1.0;"),
+        (b"R21;", b"\x010\x00> 1.0;"),
+        (b"R21;", b"\x010\x00> 1.0;"),
+        (b"R21;", b"\x010\x01> 2.0;"),
+        (b"R21;", b"bad;"),
+    ]
+    with (
+        endpoint_server("tcp", responses) as (endpoint, commands),
+        Client(endpoint) as client,
+        ThreadPoolExecutor(max_workers=1) as worker,
+    ):
+        axis = _Axis("el", client, model="AzEl 2.013", pending=None)
+        transcript = _Transcript()
+        _watch_command("watch el 2 1 0", [axis], transcript)
+        for now in range(5):
+            axis.advance(now, worker, transcript, False)
+            assert axis.future is not None
+            if now == 4:
+                with pytest.raises(RT21Error):
+                    axis.future.result(timeout=3)
+            else:
+                axis.future.result(timeout=3)
+            axis.advance(now, worker, transcript, True)
+            if now in (1, 2):
+                assert "Suspected stall" in axis.status(now, 31, debug=False)[1]
+            if now == 3:
+                assert axis.watch is None
+                _watch_command("watch el 3 1 0", [axis], transcript)
+        assert axis.watch is None
+        log = transcript.lines(False)
+        assert log.count("EL: Watch: Suspected stall at 1.0 deg.") == 1
+        assert "EL: Watch: Within tolerance at 2.0 deg." in log
+        assert "EL: Watch canceled: feedback unavailable." in log
+        assert commands == [b"R21;"] * 5
 
 
 def test_observed_fixtures_and_all_fragment_boundaries():
@@ -37,8 +129,6 @@ def test_observed_fixtures_and_all_fragment_boundaries():
                 == fixture["operator_confirmed_headings_degrees"][item["axis"]]
             )
             assert reply.raw_status_code == (0 if item["axis"] == "azimuth" else 1)
-            with pytest.raises(RT21Error, match="unsupported_query"):
-                read_command(item["query_ascii"])
             with pytest.raises(RT21Error):
                 parse_heading(frame)
 
@@ -139,6 +229,7 @@ def test_model_formats():
     assert parse_model(b"1\x01AzEl 2.013;") == "AzEl 2.013"
     for frame in (
         b"1\x01Other 2.013;",
+        b"1\x01RT-21 4.13.2.1;",
         b"\x01AzEl 2.013;",
         b"AzEl 2.013;",
         b"2\x01AzEl 2.013;",
@@ -146,6 +237,30 @@ def test_model_formats():
     ):
         with pytest.raises(RT21Error):
             parse_model(frame)
+
+
+@pytest.mark.parametrize(
+    "model,frame",
+    [
+        ("AzEl/RT-21 1.04", b"\x010\x00>-5.0;"),
+        ("AzEl 2.014", b"\x010\x00>-5.0;"),
+        ("AzEl 2.013", b"\x010\x00>-99.1;"),
+        ("AzEl 2.013", b"\x010\x00>-0.0;"),
+        ("AzEl 2.013", b"\x0112\x00>180.0;"),
+        ("RT-21 4.13.2", b"\x0165536\x00>180.0;"),
+        ("RT-21 4.13.2", b"\x010\x00>-5.0;"),
+    ],
+)
+def test_status_variant_grammar_is_model_specific(model, frame):
+    with pytest.raises(RT21Error):
+        parse_status(frame, model=model)
+
+
+def test_standard_status_does_not_consume_a_digit_or_delimiter_as_part_of_prefix():
+    for code in (ord("0"), ord(">")):
+        frame = b"\x0112" + bytes([code]) + b"> 5.0;"
+        reply = parse_status(frame, model="RT-21 4.13.2")
+        assert (reply.raw_frame, reply.raw_heading_deg, reply.raw_status_code) == (frame, 5.0, code)
 
 
 def test_frame_bounds_and_multiple_frames():
@@ -233,15 +348,365 @@ def test_client_observed_replies_over_both_transports(transport, axis):
     responses = [
         (sample["query_ascii"].encode("ascii"), bytes.fromhex(sample["rx_hex"]))
         for sample in samples
-        if sample["axis"] == axis and sample["query_ascii"] != "R21;"
+        if sample["axis"] == axis
     ]
     with endpoint_server(transport, responses) as (endpoint, commands):
         with Client(endpoint) as client:
             assert client.read_model() == "AzEl 2.013"
             assert client.read_heading() == (180 if axis == "azimuth" else 0)
-        assert commands == [b"R11;", b"BI1;"]
+            status = client.read_status()
+            assert status.raw_heading_deg == (180 if axis == "azimuth" else 0)
+            assert status.raw_status_code == (0 if axis == "azimuth" else 1)
+        assert commands == [b"R11;", b"BI1;", b"R21;"]
         with pytest.raises(RT21Error, match="not_connected"):
             client.read_heading()
+
+
+@pytest.mark.parametrize("transport", ["tcp", "serial"])
+def test_console_polls_displays_history_and_disables_queries_on_failure(transport):
+    class ScriptedTerminal:
+        def __init__(self):
+            self.lines = {}
+            self.keys = deque()
+            self.deadline = time.monotonic() + 5
+            self.steps = deque([
+                (17, "Heading: 181.0 deg", "debug\nAM1;\n"),
+                (None, "Unsupported command.", "debug off\n"),
+                (None, "Debug off.", "debug on\nr11;\n"),
+                (None, "AZ: Model: AzEl 2.013", [curses.KEY_UP]),
+                (15, "rt21> r11;", "\b\b\b\bBI1;\n"),
+                (17, "Heading: unavailable", "heading\n"),
+                (None, "AZ: Not connected.", "q\n"),
+            ])
+
+        def timeout(self, milliseconds):
+            self.wait_s = milliseconds / 1000
+
+        def getmaxyx(self):
+            return 18, 80
+
+        def erase(self):
+            self.lines.clear()
+
+        def addstr(self, row, column, text):
+            self.lines[row] = text
+
+        def addnstr(self, row, column, text, count, attribute=0):
+            self.addstr(row, column, text[:count])
+
+        def move(self, row, column):
+            pass
+
+        def refresh(self):
+            pass
+
+        def getch(self):
+            assert time.monotonic() < self.deadline, list(self.lines.values())
+            if self.steps and not self.keys:
+                row, text, keys = self.steps[0]
+                lines = [self.lines.get(row, "")] if row is not None else [
+                    self.lines.get(index, "") for index in range(1, 15)
+                ]
+                if any(line.startswith(text) for line in lines):
+                    if text in ("Heading: 181.0 deg", "Debug off."):
+                        assert self.lines[16].rstrip().endswith("Controller: Busy")
+                        assert self.lines[17].rstrip() == "Heading: 181.0 deg | Position changing"
+                    if text == "Unsupported command.":
+                        assert self.lines[16].rstrip().endswith("Controller: Busy (0x01)")
+                        assert re.fullmatch(
+                            r"Heading: 181\.0 deg \(\d+\.\ds ago\) \| Position changing",
+                            self.lines[17].rstrip(),
+                        )
+                    if text == "Heading: unavailable":
+                        assert "Offline | RT-21 unsolicited_input | Motor: Unknown" in self.lines[16]
+                        assert "DEBUG" in self.lines[0]
+                        visible_transcript = " ".join(
+                            " ".join(self.lines.get(index, "") for index in range(1, 15)).split()
+                        )
+                        assert "AZ SEND 42 49 31 3b |BI1;|" in visible_transcript
+                        noise = re.search(r"AZ RECV (?:[0-9a-f]{2} )*6e", visible_transcript)
+                        assert noise is not None
+                        assert noise.start() < visible_transcript.index("Unexpected data.")
+                        assert (
+                            "Confirm exclusive access before typing connect."
+                            in visible_transcript
+                        )
+                    self.steps.popleft()
+                    self.keys.extend(map(ord, keys) if isinstance(keys, str) else keys)
+            if self.keys:
+                return self.keys.popleft()
+            time.sleep(self.wait_s)
+            return -1
+
+    responses = [
+        (b"R11;", b"1\x01AzEl 2.013;"),
+        (b"R21;", b"\x010\x00>180.0;"),
+        (b"R21;", b"\x010\x01>181.0;"),
+        (b"R11;", b"1\x01AzEl 2.013;"),
+        (b"BI1;", b"180.0;noise;"),
+    ]
+    terminal = ScriptedTerminal()
+    with endpoint_server(transport, responses) as (endpoint, commands):
+        client = Client(endpoint)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                _run(terminal, {"az": client}, worker)
+        finally:
+            client.close()
+        assert commands == [command for command, _ in responses]
+    assert not terminal.steps
+
+
+@pytest.mark.parametrize(
+    "model,command,frame,heading,label",
+    [
+        ("AzEl/RT-21 1.03", b"R21;", b"\x010\x01>355.0;", 355.0, "Controller: Busy"),
+        ("AzEl/RT-21 1.04", b"R21;", b"\x010\x04>355.0;", 355.0, "Controller: Unknown"),
+        (
+            "AzEl 2.013", b"R21;", b"\x010\x09>-5.0;", -5.0,
+            "Controller: Busy (auto-calibration)",
+        ),
+        (
+            "RT-21 4.13.2", b"R21;", b"\x0112\x04>355.0;", 355.0,
+            "Controller: Error: Pot out of range",
+        ),
+        ("RT-21 4.13.3", b"BI1;", b"355.0;", 355.0, "Motor: Unknown"),
+    ],
+)
+def test_console_uses_firmware_profile(model, command, frame, heading, label):
+    responses = [(b"R11;", f"1\x01{model};".encode()), (command, frame)]
+    if heading < 0:
+        responses.append((b"BI1;", b"355.0;"))
+    with (
+        endpoint_server("tcp", responses) as (endpoint, commands),
+        closing(Client(endpoint)) as client,
+        ThreadPoolExecutor(max_workers=1) as worker,
+    ):
+        axis = _Axis("el", client)
+        transcript = _Transcript()
+        axis.advance(0.0, worker, transcript, False)
+        assert axis.future is not None
+        axis.future.result(timeout=3)
+        axis.advance(0.0, worker, transcript, True)
+        assert axis.future is not None
+        axis.future.result(timeout=3)
+        axis.advance(0.0, worker, transcript, True)
+        if heading < 0:
+            axis.enqueue("heading", transcript)
+            axis.advance(0.1, worker, transcript, False)
+            assert axis.future is not None
+            axis.future.result(timeout=3)
+            axis.advance(0.1, worker, transcript, True)
+            assert "EL: Heading: 355.0 deg" in transcript.lines(False)
+        header, reading = axis.status(0.1, 100, debug=False)
+        assert model in header and header.endswith(label)
+        assert reading == f"Heading: {heading:.1f} deg"
+        assert commands == [request for request, _ in responses]
+
+
+@pytest.mark.parametrize("keys", [[ord("q"), 10], [4]])
+def test_console_quit_shortcuts(monkeypatch, keys):
+    class Terminal:
+        def getmaxyx(self):
+            return 18, 80
+
+        def timeout(self, milliseconds):
+            pass
+
+        def getch(self):
+            return keys.pop(0)
+
+    class StubClient:
+        endpoint = TCP("127.0.0.1", 10001)
+        trace = None
+
+        def connect(self):
+            pass
+
+        def read_model(self):
+            return "AzEl 2.013"
+
+    monkeypatch.setattr("rt21.console._draw", lambda *args, **kwargs: None)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        _run(Terminal(), {"az": StubClient()}, worker)
+    assert not keys
+
+
+def test_console_timestamps_and_poll_interval(monkeypatch):
+    class Terminal:
+        def getmaxyx(self):
+            return 18, 80
+
+        def timeout(self, milliseconds):
+            self.wait_s = milliseconds / 1000
+
+        def getch(self):
+            if keys:
+                return keys.popleft()
+            time.sleep(self.wait_s)
+            return -1
+
+    class StubClient:
+        endpoint = TCP("127.0.0.1", 10001)
+        trace = None
+
+        def connect(self):
+            pass
+
+        def read_model(self):
+            return "AzEl 2.013"
+
+        def read_status(self):
+            polls.append(time.monotonic())
+            return parse_status(b"\x010\x00>180.0;")
+
+    keys = deque(map(ord, "poll 0\npoll x\npoll\nts\npoll 0.1\n"))
+    polls = []
+    deadline = time.monotonic() + 5
+    seen = []
+    stamp = r"\d{2}:\d{2}:\d{2}\.\d{3} "
+    stamped = False
+
+    def draw(screen, transcript, entry, cursor, status, *, debug):
+        nonlocal stamped
+        assert time.monotonic() < deadline, transcript
+        seen[:] = transcript
+        if transcript[-1].endswith(" Timestamps on."):
+            stamped = all(re.match(stamp, line) for line in transcript)
+        if len(polls) >= 4 and not keys:
+            keys.extend(map(ord, "ts off\nq\n"))
+
+    monkeypatch.setattr("rt21.console._draw", draw)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        _run(Terminal(), {"az": StubClient()}, worker, poll_s=30)
+    assert stamped
+    assert "Error: poll interval must be 0.1 to 60 seconds." in seen
+    assert seen.count("Error: poll interval must be 0.1 to 60 seconds.") == 2
+    assert "Polling every 30s." in seen
+    assert "Timestamps on." in seen and "Timestamps off." in seen
+    assert "Polling every 0.1s." in seen
+    assert not any(re.match(stamp, line) for line in seen)
+    gaps = [later - earlier for earlier, later in zip(polls[1:], polls[2:])]
+    assert gaps and all(0.09 <= gap < 1 for gap in gaps)
+
+
+@pytest.mark.parametrize("command", ["clear", "cls"])
+def test_console_clears_scrollback_without_clearing_command_history(monkeypatch, command):
+    class Terminal:
+        def getmaxyx(self):
+            return 18, 80
+
+        def timeout(self, milliseconds):
+            pass
+
+        def getch(self):
+            return next(keys)
+
+    keys = iter([*map(ord, f"help\n{command}\n"), curses.KEY_UP, curses.KEY_UP, 4])
+    frames = []
+
+    def draw(screen, transcript, entry, cursor, status, *, debug):
+        frames.append((entry, transcript))
+
+    monkeypatch.setattr("rt21.console._draw", draw)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        _run(Terminal(), {}, worker)
+    assert "rt21> help" in frames[-4][1]
+    assert frames[-3:] == [("", []), (command, []), ("help", [])]
+
+
+def test_console_endpoint_formats(monkeypatch):
+    def resolve(host, port, *, type):
+        assert (host, port, type) == ("rotator.example", 10002, socket.SOCK_STREAM)
+        return [(socket.AF_INET, type, 0, "", ("192.0.2.11", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    assert _parse_endpoint("tcp://rotator.example:10002", 4800) == TCP("192.0.2.11", 10002)
+    assert _parse_endpoint("tcp://[2001:db8::1]:10001", 4800) == TCP("2001:db8::1", 10001)
+    assert _parse_endpoint("/dev/ttyUSB0", 9600) == Serial("/dev/ttyUSB0", 9600)
+    with pytest.raises(ValueError, match="native Windows serial"):
+        _parse_endpoint("COM3", 4800)
+    with pytest.raises(ValueError, match="expected tcp:"):
+        _parse_endpoint("tcp://192.0.2.10:10001/path", 4800)
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        ([], "specify at least one"),
+        (["--az", "tcp://127.0.0.1:10001", "--el", "tcp://127.0.0.1:10001"], "distinct endpoints"),
+        (["--az", "tcp://127.0.0.1:10001", "--poll", "0.05"], "--poll: poll interval"),
+    ],
+)
+def test_console_rejects_missing_or_shared_endpoint(args, message, capsys):
+    with pytest.raises(SystemExit) as exc:
+        main(args)
+    assert exc.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_console_keeps_polling_and_logs_elevation_status_after_azimuth_failure(monkeypatch):
+    class Terminal:
+        def getmaxyx(self):
+            return 8, 32
+
+        def timeout(self, milliseconds):
+            self.wait_s = milliseconds / 1000
+
+        def getch(self):
+            if keys:
+                return keys.popleft()
+            time.sleep(self.wait_s)
+            return -1
+
+    keys = deque()
+    saw_position_change = False
+    saw_pulse = False
+    deadline = time.monotonic() + 5
+
+    def draw(screen, transcript, entry, cursor, status, *, debug):
+        nonlocal saw_position_change, saw_pulse
+        assert time.monotonic() < deadline, status
+        assert len(status) == 4
+        assert all(len(line) <= 31 for line in status)
+        if status[3].startswith("Heading: 41.0 deg"):
+            assert "Position changing" not in status[3]
+            if status[2] == "EL AzEl 2.013 | Busy":
+                saw_pulse = True
+        if status[3] == "42.0 deg | Position changing":
+            assert status[2] == "EL AzEl 2.013 | Unknown"
+            saw_position_change = True
+        if (
+            not keys and not entry and status[0] == "AZ Offline | Motor: Unknown"
+            and status[1] == "Heading: unavailable"
+            and status[2] == "EL AzEl 2.013 | Normal"
+            and status[3].startswith("Heading: 42.0 deg")
+        ):
+            assert "EL: Controller: Busy" in transcript
+            assert "EL: Controller: Unknown" in transcript
+            assert list(transcript).count("EL: Controller: Normal") == 2
+            keys.extend(map(ord, "quit\n"))
+
+    monkeypatch.setattr("rt21.console._draw", draw)
+    az_replies = [(b"R11;", b"\x01RT-21 Version 3.05;"), (b"BI1;", b"bad;")]
+    el_replies = [
+        (b"R11;", b"1\x01AzEl 2.013;"),
+        (b"R21;", b"\x010\x00>41.0;"),
+        (b"R21;", b"\x010\x01>41.0;"),
+        (b"R21;", b"\x010\x06>42.0;"),
+        (b"R21;", b"\x010\x00>42.0;"),
+    ]
+    with (
+        endpoint_server("tcp", az_replies) as (az, az_commands),
+        endpoint_server("serial", el_replies) as (el, el_commands),
+        closing(Client(az)) as az_client, closing(Client(el)) as el_client,
+        ThreadPoolExecutor(max_workers=2) as worker,
+    ):
+        _run(Terminal(), {"az": az_client, "el": el_client}, worker)
+        assert az_commands == [b"R11;", b"BI1;"]
+        assert el_commands == [b"R11;", b"R21;", b"R21;", b"R21;", b"R21;"]
+        assert saw_position_change
+        assert saw_pulse
 
 
 @pytest.mark.parametrize("trailing", [b"", b"\x01", b"045.5;"])
@@ -364,7 +829,7 @@ def test_transaction_lock_is_bounded_and_commands_are_read_only():
             client.read_heading()
     finally:
         client._lock.release()
-    for command in (";", "ST1;", "R21;", "AM1;", "AP1180.0;", "W00;", "AI1;"):
+    for command in (";", "ST1;", "AM1;", "AP1180.0;", "W00;", "AI1;"):
         with pytest.raises(RT21Error, match="unsupported_query"):
             read_command(command)
 

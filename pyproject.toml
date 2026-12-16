@@ -19,6 +19,9 @@ classifiers = [
 Repository = "https://github.com/getpwnam/greenheron-rt21"
 Issues = "https://github.com/getpwnam/greenheron-rt21/issues"
 
+[project.scripts]
+rt21-console = "rt21.console:main"
+
 [project.optional-dependencies]
 test = ["pytest>=8", "ruff>=0.16"]
 

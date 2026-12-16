@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from enum import Enum, auto
 
 
 class RT21Error(Exception):
@@ -35,7 +36,7 @@ class FrameDecoder:
 
 
 def read_command(query: str) -> bytes:
-    if query not in {"R11;", "BI1;"}:
+    if query not in {"R11;", "BI1;", "R21;"}:
         raise RT21Error("unsupported_query")
     return query.encode("ascii")
 
@@ -64,26 +65,81 @@ def parse_heading(frame: bytes) -> float:
 
 @dataclass(frozen=True)
 class StatusReply:
-    """Observed AzEl reply with opaque status, not physical motor-state assurance."""
+    """Controller reply with raw degrees and status, not physical motor-state assurance."""
 
     raw_frame: bytes
     raw_heading_deg: float
     raw_status_code: int
 
 
-def parse_status(frame: bytes) -> StatusReply:
-    """Parse only the captured binary AzEl family; never infer running/stopped."""
-    if re.fullmatch(rb"\x010[^;]> ?[0-9]{1,3}\.[0-9];", frame) is None:
+class FirmwareProfile(Enum):
+    UNKNOWN = auto()
+    LEGACY_AZEL = auto()
+    MODERN_AZEL = auto()
+    STANDARD = auto()
+
+    def status_label(self, code: int) -> str:
+        if self is not FirmwareProfile.UNKNOWN:
+            if code == 0:
+                return "Normal"
+            if code == 1:
+                return "Busy"
+        if self is FirmwareProfile.MODERN_AZEL and code == 9:
+            return "Busy (auto-calibration)"
+        if self is FirmwareProfile.STANDARD:
+            return {
+                2: "Error: No motion",
+                3: "Error: Pot calibration",
+                4: "Error: Pot out of range",
+                5: "Error: Counter range",
+            }.get(code, "Unknown")
+        return "Unknown"
+
+
+_FIRMWARE_PROFILES = {
+    "AzEl/RT-21 1.03": FirmwareProfile.LEGACY_AZEL,
+    "AzEl/RT-21 1.04": FirmwareProfile.LEGACY_AZEL,
+    "AzEl 2.013": FirmwareProfile.MODERN_AZEL,
+    "RT-21 4.13.2": FirmwareProfile.STANDARD,
+}
+
+
+def firmware_profile(model: str | None) -> FirmwareProfile:
+    if model is not None:
+        return _FIRMWARE_PROFILES.get(model, FirmwareProfile.UNKNOWN)
+    return FirmwareProfile.UNKNOWN
+
+
+def parse_status(frame: bytes, *, model: str | None = None) -> StatusReply:
+    """Parse the selected firmware's R21 reply, defaulting to unsigned SOH/0 framing."""
+    profile = firmware_profile(model)
+    prefix = rb"(0|[1-9][0-9]{0,4})" if profile is FirmwareProfile.STANDARD else rb"(0)"
+    heading = rb" ?[0-9]{1,3}"
+    if profile is FirmwareProfile.MODERN_AZEL:
+        heading = rb"(?: ?[0-9]{1,3}|-[1-9]?[0-9])"
+    match = re.fullmatch(rb"\x01" + prefix + rb"([^;])>(" + heading + rb"\.[0-9];)", frame)
+    if match is None or int(match[1]) > 65535:
         raise RT21Error("invalid_status_reply")
+    field = match[3]
+    if field.startswith(b"-"):
+        degrees = float(field[:-1])
+        # AzEl 2.013 wraps whole degrees above 260, so 261.0 becomes -99.0.
+        if not -99.0 <= degrees < 0:
+            raise RT21Error("heading_out_of_range")
+    else:
+        degrees = parse_heading(field)
     return StatusReply(
         raw_frame=bytes(frame),
-        raw_heading_deg=parse_heading(frame[4:]),
-        raw_status_code=frame[2],
+        raw_heading_deg=degrees,
+        raw_status_code=match[2][0],
     )
 
 
 def parse_model(frame: bytes) -> str:
-    if re.fullmatch(rb"1\x01AzEl [0-9]+\.[0-9]+;", frame) is not None:
+    if re.fullmatch(
+        rb"1\x01(?:AzEl(?:/RT-21)? [0-9]+\.[0-9]+|RT-21 [0-9]+(?:\.[0-9]+){1,2});",
+        frame,
+    ) is not None:
         return frame[2:-1].decode("ascii")
     if re.fullmatch(rb"\x01RT-21 Version [0-9]+\.[0-9]+;", frame) is None:
         raise RT21Error("invalid_model_reply")

@@ -15,7 +15,7 @@ from .protocol import (
     parse_status,
     stage_command,
 )
-from .transport import TCP, ByteStream, Options, Serial, _query, query
+from .transport import TCP, ByteStream, Options, Serial, Trace, query
 
 T = TypeVar("T")
 
@@ -23,10 +23,18 @@ T = TypeVar("T")
 class Client:
     """One physical channel. Construction performs no I/O."""
 
-    def __init__(self, endpoint: TCP | Serial, *, options: Options | None = None) -> None:
+    def __init__(
+        self,
+        endpoint: TCP | Serial,
+        *,
+        options: Options | None = None,
+        trace: Trace | None = None,
+    ) -> None:
         self.endpoint = endpoint
         self.options = Options() if options is None else options
+        self.trace = trace
         self._stream: ByteStream | None = None
+        self._model: str | None = None
         self._lock = threading.Lock()
 
     def _acquire(self) -> None:
@@ -45,11 +53,13 @@ class Client:
                 raise RT21Error("connect_timeout") from exc
             except OSError as exc:
                 raise RT21Error("transport_error") from exc
+            self._stream.trace = self.trace
         finally:
             self._lock.release()
 
     def _close(self) -> None:
         stream, self._stream = self._stream, None
+        self._model = None
         if stream is not None:
             stream.close()
 
@@ -77,10 +87,19 @@ class Client:
             self._lock.release()
 
     def read_model(self) -> str:
-        return self._read("R11;", parse_model)
+        """Read the identity and select the status reply format for this connection."""
+        def remember_model(frame: bytes) -> str:
+            self._model = parse_model(frame)
+            return self._model
+
+        return self._read("R11;", remember_model)
 
     def read_heading(self) -> float:
         return self._read("BI1;", parse_heading)
+
+    def read_status(self) -> StatusReply:
+        """Read heading and raw status; call read_model first for variant-specific framing."""
+        return self._read("R21;", lambda frame: parse_status(frame, model=self._model))
 
     def __enter__(self) -> Client:
         self.connect()
@@ -96,9 +115,6 @@ class MotionClient(Client):
     def __enter__(self) -> MotionClient:
         super().__enter__()
         return self
-
-    def read_status(self) -> StatusReply:
-        return self._transaction(lambda stream: parse_status(_query(stream, b"R21;", self.options)))
 
     def _write(self, data: bytes, *, before_write: Callable[[], None] | None = None) -> None:
         def send(stream: ByteStream) -> None:
